@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use windows::Win32::Foundation::{
     COLORREF, ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
-use windows::Win32::Graphics::Gdi::ValidateRect;
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::POWERBROADCAST_SETTING;
 use windows::Win32::System::SystemServices::GUID_ACDC_POWER_SOURCE;
@@ -31,9 +31,7 @@ use crate::platform::desktop::{AttachError, Host, class_is, host_client_origin};
 
 pub const WM_APP_RENDER: u32 = WM_APP + 1;
 pub const WM_APP_TRAY: u32 = WM_APP + 2;
-pub const WM_APP_REEVALUATE: u32 = WM_APP + 3;
 pub const WM_APP_WALLPAPER_DESTROYED: u32 = WM_APP + 4;
-pub const WM_APP_FOREGROUND: u32 = WM_APP + 5;
 
 /// `GWLP_USERDATA` marker set by `WallpaperWindow::destroy` before `DestroyWindow`.
 const DESTROYING: isize = 1;
@@ -69,8 +67,8 @@ pub enum UiEvent {
     LayoutChanged,
     Render,
     TrayMenuRequested,
+    /// Windows moved, showed, hid or changed foreground since the last re-evaluation.
     Reevaluate,
-    ForegroundChanged,
     SessionLock(bool),
     PowerSource { on_battery: bool },
     Resumed,
@@ -86,6 +84,9 @@ const LAYOUT_DEBOUNCE_TIMER: usize = 1;
 const LAYOUT_DEBOUNCE_MS: u32 = 300;
 /// One-shot timer for the startup/recovery frame check.
 const WATCHDOG_TIMER: usize = 2;
+/// One-shot timer that gathers a burst of window events into one re-evaluation. `WM_TIMER` is
+/// only delivered when no posted message or input is waiting, so a tray click goes first.
+const REEVALUATE_TIMER: usize = 3;
 
 /// The handler passed to `Ui::run`, with its lifetime erased.
 type HandlerPtr = *mut (dyn FnMut(UiEvent) + 'static);
@@ -215,14 +216,6 @@ unsafe extern "system" fn controller_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             push_event(UiEvent::WallpaperDestroyed);
             LRESULT(0)
         }
-        WM_APP_REEVALUATE => {
-            push_event(UiEvent::Reevaluate);
-            LRESULT(0)
-        }
-        WM_APP_FOREGROUND => {
-            push_event(UiEvent::ForegroundChanged);
-            LRESULT(0)
-        }
         WM_WTSSESSION_CHANGE => {
             let event = match wparam.0 as u32 {
                 WTS_SESSION_LOCK => Some(UiEvent::SessionLock(true)),
@@ -260,6 +253,7 @@ unsafe extern "system" fn controller_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             // NOTIFYICON_VERSION_4: the event is in LOWORD(lParam).
             let event = (lparam.0 as u32) & 0xFFFF;
             if event == WM_CONTEXTMENU || event == NIN_SELECT || event == NIN_SELECT | NINF_KEY {
+                crate::log!("tray: message {event:#x}");
                 push_event(UiEvent::TrayMenuRequested);
             }
             LRESULT(0)
@@ -277,6 +271,11 @@ unsafe extern "system" fn controller_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         WM_TIMER if wparam.0 == LAYOUT_DEBOUNCE_TIMER => {
             let _ = unsafe { KillTimer(Some(hwnd), LAYOUT_DEBOUNCE_TIMER) };
             push_event(UiEvent::LayoutChanged);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == REEVALUATE_TIMER => {
+            let _ = unsafe { KillTimer(Some(hwnd), REEVALUATE_TIMER) };
+            push_event(UiEvent::Reevaluate);
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == WATCHDOG_TIMER => {
@@ -324,11 +323,12 @@ pub(crate) fn request_layout_check() {
     }
 }
 
-/// Posts `msg` to the controller, if it exists.
-pub(crate) fn post_to_controller(msg: u32) {
+/// Starts the one-shot re-evaluation timer, from the UI thread's WinEvent callback.
+pub(crate) fn request_reevaluate() {
     let controller = CONTROLLER.load(Ordering::SeqCst);
     if controller != 0 {
-        let _ = unsafe { PostMessageW(Some(WindowHandle(controller).hwnd()), msg, WPARAM(0), LPARAM(0)) };
+        let hwnd = WindowHandle(controller).hwnd();
+        unsafe { SetTimer(Some(hwnd), REEVALUATE_TIMER, crate::occlusion::REEVALUATE_DELAY_MS, None) };
     }
 }
 
@@ -465,8 +465,14 @@ unsafe extern "system" fn wallpaper_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
         WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
-            // The swap chain draws the window; there is nothing to paint.
-            let _ = unsafe { ValidateRect(Some(hwnd), None) };
+            // The swap chain draws the window; there is nothing to paint. `ValidateRect` alone
+            // left this hidden child of Progman getting WM_PAINT about 100k times a second,
+            // which kept the UI thread at 100% and starved its timers.
+            let mut ps = PAINTSTRUCT::default();
+            unsafe {
+                BeginPaint(hwnd, &mut ps);
+                let _ = EndPaint(hwnd, &ps);
+            }
             LRESULT(0)
         }
         WM_DESTROY => {

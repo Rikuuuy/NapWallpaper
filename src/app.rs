@@ -174,8 +174,7 @@ pub fn run() -> i32 {
         UiEvent::LayoutChanged => app.on_layout_changed(),
         UiEvent::TrayMenuRequested => app.on_tray_menu(),
         UiEvent::Close | UiEvent::EndSession => app.exit(),
-        UiEvent::Reevaluate => app.reevaluate(),
-        UiEvent::ForegroundChanged => {
+        UiEvent::Reevaluate => {
             if let Some(w) = &mut app.watchers {
                 w.track_foreground();
             }

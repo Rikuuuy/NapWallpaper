@@ -35,6 +35,8 @@ pub struct TrayMenuState {
 pub struct Tray {
     controller: WindowHandle,
     data: RefCell<NOTIFYICONDATAW>,
+    /// The tooltip Explorer shows now; unchanged text is not sent again.
+    tip: RefCell<String>,
 }
 
 impl Tray {
@@ -50,12 +52,16 @@ impl Tray {
             ..Default::default()
         };
         set_tip(&mut data, tooltip);
-        let tray = Tray { controller, data: RefCell::new(data) };
+        let tray = Tray { controller, data: RefCell::new(data), tip: RefCell::new(tooltip.to_owned()) };
         tray.register()?;
         Ok(tray)
     }
 
     pub fn set_tooltip(&self, text: &str) {
+        if *self.tip.borrow() == text {
+            return;
+        }
+        *self.tip.borrow_mut() = text.to_owned();
         let mut data = self.data.borrow_mut();
         set_tip(&mut data, text);
         if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &*data) }.as_bool() {
@@ -97,6 +103,7 @@ impl Tray {
 
     /// Shows the menu at the cursor and waits for a choice; `None` when dismissed.
     pub fn show_menu(&self, state: &TrayMenuState) -> Option<MenuCommand> {
+        crate::log!("tray: menu build start");
         let menu = match build_menu(state) {
             Ok(m) => m,
             Err(e) => {
@@ -104,12 +111,14 @@ impl Tray {
                 return None;
             }
         };
+        crate::log!("tray: menu build end");
         let hwnd = self.controller.hwnd();
         let mut pt = POINT::default();
         let id = unsafe {
             let _ = GetCursorPos(&mut pt);
             // Without this the menu does not close when the user clicks elsewhere.
             let _ = SetForegroundWindow(hwnd);
+            crate::log!("tray: TrackPopupMenu entered");
             let id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, None, hwnd, None);
             let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
             // Also destroys the submenus.

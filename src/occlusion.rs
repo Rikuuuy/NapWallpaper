@@ -1,5 +1,7 @@
 //! Pure math for auto-pause: which monitors are fully covered by ordinary
 //! windows, and whether the foreground window is fullscreen.
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::geom::Rect;
 
 /// What auto-pause needs to know about one top-level window.
@@ -103,9 +105,52 @@ pub fn is_fullscreen(fg: &WindowInfo, monitor: Rect) -> bool {
 pub fn notification_state_is_fullscreen(state: i32) -> bool {
     matches!(state, 2..=4)
 }
+
+/// How long window events are gathered into one re-evaluation. Short enough that auto-pause
+/// still reacts within about 100 ms.
+pub const REEVALUATE_DELAY_MS: u32 = 50;
+
+/// At most one pending re-evaluation: the first event of a burst arms its timer, later events
+/// join it until the re-evaluation starts and calls `clear`. Not reset by later events, so a
+/// steady stream (a window being dragged) still re-evaluates every `REEVALUATE_DELAY_MS`.
+#[derive(Default)]
+pub struct Pending(AtomicBool);
+
+impl Pending {
+    pub const fn new() -> Pending {
+        Pending(AtomicBool::new(false))
+    }
+
+    /// True for the event that has to arm the timer.
+    pub fn request(&self) -> bool {
+        !self.0.swap(true, Ordering::SeqCst)
+    }
+
+    pub fn clear(&self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_burst_arms_one_reevaluation() {
+        let p = Pending::new();
+        assert!(p.request());
+        assert!(!p.request());
+        assert!(!p.request());
+    }
+
+    #[test]
+    fn events_after_the_reevaluation_starts_arm_again() {
+        let p = Pending::new();
+        assert!(p.request());
+        p.clear();
+        assert!(p.request());
+        assert!(!p.request());
+    }
     // Owner's layout: primary 1920x1080 with a 48-px taskbar, laptop panel to the left.
     const MON: Rect = Rect::new(0, 0, 1920, 1080);
     const WORK: Rect = Rect::new(0, 0, 1920, 1032);

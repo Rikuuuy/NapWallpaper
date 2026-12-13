@@ -1,6 +1,6 @@
 //! The persistent diagnostic log: `%LOCALAPPDATA%\NapWallpaper\napwallpaper.log`, capped at
 //! `CAP` bytes with one rotated copy (`napwallpaper.log.1`). Only startup, attach, load,
-//! first-frame and error lines go here, never one per frame.
+//! first-frame, tray-click and error lines go here, never one per frame.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;

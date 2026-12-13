@@ -1,8 +1,6 @@
 //! Event sources for auto-pause: session lock, power source, and WinEvent hooks that ask for a
 //! re-evaluation when windows move, show, hide, minimize or change foreground. Nothing polls.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, RECT, TRUE};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::System::Power::{
@@ -26,13 +24,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::BOOL;
 
 use crate::geom::Rect;
-use crate::occlusion::WindowInfo;
+use crate::occlusion::{Pending, WindowInfo};
 use crate::platform::desktop::class_is;
 use crate::platform::monitor::monitor_for_window;
-use crate::platform::window::{WM_APP_FOREGROUND, WM_APP_REEVALUATE, WindowHandle, post_to_controller};
+use crate::platform::window::{WindowHandle, request_reevaluate};
 
-/// Set when a `WM_APP_REEVALUATE` is in flight, so a burst of events posts only one.
-static PENDING: AtomicBool = AtomicBool::new(false);
+/// Set while a re-evaluation is pending, so a burst of events arms the timer only once.
+static PENDING: Pending = Pending::new();
 
 /// Every registration auto-pause needs. Dropping it unhooks and unregisters all of them.
 pub struct Watchers {
@@ -126,7 +124,7 @@ fn hook(min: u32, max: u32, pid: u32) -> HWINEVENTHOOK {
 
 unsafe extern "system" fn window_event(
     _hook: HWINEVENTHOOK,
-    event: u32,
+    _event: u32,
     window: HWND,
     id_object: i32,
     id_child: i32,
@@ -139,16 +137,15 @@ unsafe extern "system" fn window_event(
     if unsafe { GetAncestor(window, GA_ROOT) } != window {
         return;
     }
-    if event == EVENT_SYSTEM_FOREGROUND {
-        post_to_controller(WM_APP_FOREGROUND);
-    } else if !PENDING.swap(true, Ordering::SeqCst) {
-        post_to_controller(WM_APP_REEVALUATE);
+    // Foreground changes join the same pending re-evaluation, which also moves the location hook.
+    if PENDING.request() {
+        request_reevaluate();
     }
 }
 
-/// Lets the next window event post a re-evaluation again.
+/// Lets the next window event arm a re-evaluation again.
 pub fn clear_pending() {
-    PENDING.store(false, Ordering::SeqCst);
+    PENDING.clear();
 }
 
 /// Every top-level window, top of the z-order first.
