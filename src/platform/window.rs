@@ -58,7 +58,7 @@ impl WindowHandle {
 }
 
 /// Something the UI thread has to react to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum UiEvent {
     Close,
     EndSession,
@@ -66,8 +66,8 @@ pub enum UiEvent {
     WallpaperDestroyed,
     LayoutChanged,
     Render,
-    /// A tray click: the `NOTIFYICON_VERSION_4` message and the icon's anchor point.
-    TrayMenuRequested { message: u32, x: i32, y: i32 },
+    /// An item chosen from the tray menu, which the controller wndproc already showed.
+    TrayCommand(crate::menu::MenuCommand),
     /// Windows moved, showed, hid or changed foreground since the last re-evaluation.
     Reevaluate,
     SessionLock(bool),
@@ -257,7 +257,12 @@ unsafe extern "system" fn controller_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                 // The anchor (icon position, screen coordinates) is in wParam: GET_X/Y_LPARAM.
                 let x = (wparam.0 & 0xFFFF) as u16 as i16 as i32;
                 let y = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
-                push_event(UiEvent::TrayMenuRequested { message: event, x, y });
+                // Shown here, synchronously, so foreground is taken while the click is fresh.
+                // WM_LBUTTONUP / WM_RBUTTONUP duplicates of the same click are ignored above.
+                if let Some(cmd) = crate::platform::tray::show_menu(hwnd, event, x, y) {
+                    push_event(UiEvent::TrayCommand(cmd));
+                    dispatch_events();
+                }
             }
             LRESULT(0)
         }

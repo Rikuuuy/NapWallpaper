@@ -167,12 +167,13 @@ pub fn run() -> i32 {
     // The first power notification arrives in the message loop; this is the state until then.
     app.set_on_battery(watch::on_battery());
     app.reevaluate();
+    app.cache_menu_state();
     let result = ui.run(|event| match event {
         UiEvent::Render => app.on_render(),
         UiEvent::TaskbarCreated => app.on_taskbar_created(),
         UiEvent::WallpaperDestroyed => app.on_wallpaper_destroyed(),
         UiEvent::LayoutChanged => app.on_layout_changed(),
-        UiEvent::TrayMenuRequested { message, x, y } => app.on_tray_menu(message, x, y),
+        UiEvent::TrayCommand(cmd) => app.on_tray_command(cmd),
         UiEvent::Close | UiEvent::EndSession => app.exit(),
         UiEvent::Reevaluate => {
             if let Some(w) = &mut app.watchers {
@@ -296,9 +297,19 @@ impl App {
         }
     }
 
-    fn on_tray_menu(&mut self, message: u32, x: i32, y: i32) {
-        let Some(tray) = &self.tray else { return };
-        let Some(cmd) = tray.show_menu(&self.menu_state(), message, x, y) else { return };
+    /// Hands the tray the state its next menu shows; called after anything the menu shows changed.
+    fn cache_menu_state(&self) {
+        if let Some(tray) = &self.tray {
+            tray.set_menu_state(self.menu_state());
+        }
+    }
+
+    fn on_tray_command(&mut self, cmd: MenuCommand) {
+        self.run_tray_command(cmd);
+        self.cache_menu_state();
+    }
+
+    fn run_tray_command(&mut self, cmd: MenuCommand) {
         match cmd {
             MenuCommand::ChooseFile => {
                 if let Some(path) = pick_media_file(self.ui) {
@@ -360,6 +371,7 @@ impl App {
                 self.tray = Tray::add(self.ui, &status_text(&self.pause, name.as_deref()))
                     .map_err(|e| diag!("tray icon failed: {e}"))
                     .ok();
+                self.cache_menu_state();
             }
         }
         let _ = self.reattach();
