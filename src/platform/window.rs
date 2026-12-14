@@ -66,7 +66,8 @@ pub enum UiEvent {
     WallpaperDestroyed,
     LayoutChanged,
     Render,
-    TrayMenuRequested,
+    /// A tray click: the `NOTIFYICON_VERSION_4` message and the icon's anchor point.
+    TrayMenuRequested { message: u32, x: i32, y: i32 },
     /// Windows moved, showed, hid or changed foreground since the last re-evaluation.
     Reevaluate,
     SessionLock(bool),
@@ -253,8 +254,10 @@ unsafe extern "system" fn controller_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             // NOTIFYICON_VERSION_4: the event is in LOWORD(lParam).
             let event = (lparam.0 as u32) & 0xFFFF;
             if event == WM_CONTEXTMENU || event == NIN_SELECT || event == NIN_SELECT | NINF_KEY {
-                crate::log!("tray: message {event:#x}");
-                push_event(UiEvent::TrayMenuRequested);
+                // The anchor (icon position, screen coordinates) is in wParam: GET_X/Y_LPARAM.
+                let x = (wparam.0 & 0xFFFF) as u16 as i16 as i32;
+                let y = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                push_event(UiEvent::TrayMenuRequested { message: event, x, y });
             }
             LRESULT(0)
         }

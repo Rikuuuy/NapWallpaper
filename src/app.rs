@@ -172,7 +172,7 @@ pub fn run() -> i32 {
         UiEvent::TaskbarCreated => app.on_taskbar_created(),
         UiEvent::WallpaperDestroyed => app.on_wallpaper_destroyed(),
         UiEvent::LayoutChanged => app.on_layout_changed(),
-        UiEvent::TrayMenuRequested => app.on_tray_menu(),
+        UiEvent::TrayMenuRequested { message, x, y } => app.on_tray_menu(message, x, y),
         UiEvent::Close | UiEvent::EndSession => app.exit(),
         UiEvent::Reevaluate => {
             if let Some(w) = &mut app.watchers {
@@ -296,9 +296,9 @@ impl App {
         }
     }
 
-    fn on_tray_menu(&mut self) {
+    fn on_tray_menu(&mut self, message: u32, x: i32, y: i32) {
         let Some(tray) = &self.tray else { return };
-        let Some(cmd) = tray.show_menu(&self.menu_state()) else { return };
+        let Some(cmd) = tray.show_menu(&self.menu_state(), message, x, y) else { return };
         match cmd {
             MenuCommand::ChooseFile => {
                 if let Some(path) = pick_media_file(self.ui) {

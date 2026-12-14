@@ -4,12 +4,14 @@ use std::cell::RefCell;
 use windows::Win32::Foundation::{LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
-    NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NOTIFYICON_VERSION_4, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect, Shell_NotifyIconW,
 };
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CheckMenuRadioItem, CreatePopupMenu, DestroyMenu, GetCursorPos, HMENU, IDI_APPLICATION,
     LoadIconW, MF_BYCOMMAND, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, PostMessageW,
-    SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_NULL,
+    SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN,
+    TPM_RIGHTBUTTON, TPM_TOPALIGN, TPM_VERTICAL, TPM_WORKAREA, TPMPARAMS, TrackPopupMenuEx, WM_NULL,
 };
 use windows::core::{HSTRING, PCWSTR};
 
@@ -101,9 +103,9 @@ impl Tray {
         Ok(())
     }
 
-    /// Shows the menu at the cursor and waits for a choice; `None` when dismissed.
-    pub fn show_menu(&self, state: &TrayMenuState) -> Option<MenuCommand> {
-        crate::log!("tray: menu build start");
+    /// Shows the menu at the icon (`x`, `y` is the anchor Explorer sent with `message`) and
+    /// waits for a choice; `None` when dismissed.
+    pub fn show_menu(&self, state: &TrayMenuState, message: u32, x: i32, y: i32) -> Option<MenuCommand> {
         let menu = match build_menu(state) {
             Ok(m) => m,
             Err(e) => {
@@ -111,21 +113,50 @@ impl Tray {
                 return None;
             }
         };
-        crate::log!("tray: menu build end");
         let hwnd = self.controller.hwnd();
-        let mut pt = POINT::default();
-        let id = unsafe {
-            let _ = GetCursorPos(&mut pt);
-            // Without this the menu does not close when the user clicks elsewhere.
-            let _ = SetForegroundWindow(hwnd);
-            crate::log!("tray: TrackPopupMenu entered");
-            let id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, None, hwnd, None);
+        let data = self.data.borrow();
+        let id = NOTIFYICONIDENTIFIER {
+            cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
+            hWnd: data.hWnd,
+            uID: data.uID,
+            ..Default::default()
+        };
+        drop(data);
+        let icon = unsafe { Shell_NotifyIconGetRect(&id) }.ok();
+        let mut pt = POINT { x, y };
+        if pt.x == 0 && pt.y == 0 {
+            if let Some(r) = icon {
+                pt = POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 };
+            } else {
+                let _ = unsafe { GetCursorPos(&mut pt) };
+            }
+        }
+        // Open away from the screen edge the taskbar is on, so the menu sits beside the icon.
+        let (mut h, mut v) = (TPM_LEFTALIGN, TPM_TOPALIGN);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if unsafe { GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut info) }.as_bool() {
+            let work = info.rcWork;
+            if pt.x > (work.left + work.right) / 2 {
+                h = TPM_RIGHTALIGN;
+            }
+            if pt.y > (work.top + work.bottom) / 2 {
+                v = TPM_BOTTOMALIGN;
+            }
+        }
+        let align = h | v;
+        let params = icon.map(|r| TPMPARAMS { cbSize: size_of::<TPMPARAMS>() as u32, rcExclude: r });
+        let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_WORKAREA | TPM_VERTICAL | align;
+        let (fg, cmd) = unsafe {
+            // Without foreground the menu opens hidden and does not close on a click elsewhere.
+            let fg = SetForegroundWindow(hwnd).as_bool();
+            let cmd = TrackPopupMenuEx(menu, flags.0, pt.x, pt.y, hwnd, params.as_ref().map(|p| p as *const _));
             let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
             // Also destroys the submenus.
             let _ = DestroyMenu(menu);
-            id
+            (fg, cmd.0)
         };
-        MenuCommand::from_id(id.0 as u32)
+        crate::log!("tray: message {message:#x} anchor=({},{}) foreground={fg} result={cmd}", pt.x, pt.y);
+        MenuCommand::from_id(cmd as u32)
     }
 }
 
